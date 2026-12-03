@@ -129,6 +129,25 @@ parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "r
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+# ---- per-rollout treatment of large action gradients (blinkmimic/gradcap.py; defaults: off, update path unchanged) ----
+parser.add_argument("--rollout_cap", type=float, default=0.0,
+                    help="k > 0: rollouts whose action-gradient norm G_b exceeds k x the batch median get --cap_mode "
+                         "(Trust What Repeats caps at k = 10); 0 = off")
+parser.add_argument("--cap_mode", type=str, default="scale", choices=["scale", "drop", "switch"],
+                    help="scale: the rollout's objective is scaled so that its action gradient has norm k x median; drop: "
+                         "weight 0; switch: its action gradient is replaced by a zeroth-order estimate (antithetic Gaussian "
+                         "action shifts imagined in the world model) capped at the same norm")
+parser.add_argument("--switch_n", type=int, default=256, help="--cap_mode switch: antithetic pairs per rollout")
+parser.add_argument("--switch_sigma", type=float, default=0.05, help="--cap_mode switch: std of the action shifts")
+parser.add_argument("--switch_m", type=int, default=32,
+                    help="--cap_mode switch: the m rollouts with the largest G_b get an estimate (fixed size for CUDA "
+                         "graphs); those of them above the cap are switched, any further tail rollouts are scaled")
+parser.add_argument("--noise_ref_ori", type=float, default=None,
+                    help="half-width of the observation noise on the reference-relative root orientation (default: the "
+                         "robot's sensing config, 0.05; the official SuperMimic code has none, i.e. 0)")
+parser.add_argument("--ckpt_full_at", type=str, default="",
+                    help="comma-separated iterations at which probe_XXXXXX.pt (live and averaged policy, world model, "
+                         "critic) is written for tools/grad_probe.py")
 args = parser.parse_args()
 
 import torch
@@ -146,6 +165,7 @@ from blinkmimic.networks import Critic, Policy, WorldModel, check_pruned, policy
 from blinkmimic.mirror import Mirror
 from blinkmimic.objective import actor_objective
 from blinkmimic.mdp import flatten_state
+import blinkmimic.gradcap as gradcap
 from blinkmimic.robot import get_robot
 from blinkmimic.sensing import ObsPipeline
 
@@ -164,6 +184,8 @@ motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing)
+if args.noise_ref_ori is not None:  # obs_noise layout: q, qd, angular velocity, gravity, previous action, 6D reference orientation
+    mdp.obs_noise[-6:] = args.noise_ref_ori
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
@@ -294,6 +316,17 @@ def _imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st):
     return S1, a, o_hist, f1, motion.goal(f1, K), st
 
 
+def _imag_step_shift(S, o_hist, a_prev, f, xi, xi_n, g, da, u):
+    """_imag_step with an additive action shift ``da`` (its gradient is the rollout's action gradient, the policy reacting
+    downstream) and given uniform draws ``u`` in [-1, 1] for the observation noise (the same noise can be replayed)."""
+    a = pi(o_hist, g) + da
+    S1 = wm.step(S, a, a_prev, xi_n)
+    f1 = f + 1
+    o1 = mdp.obs(S1, a, xi, f1) + u * mdp.obs_noise
+    o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
+    return S1, a, o_hist, f1, motion.goal(f1, K)
+
+
 def _reward_term(S, f, a, a_prev):
     return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f)
 
@@ -324,6 +357,7 @@ wm_rollout = torch.compile(_wm_rollout)
 wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
 imag_step_sensed = torch.compile(_imag_step_sensed)
+imag_step_shift = torch.compile(_imag_step_shift)
 reward_term = torch.compile(_reward_term)
 critic_input_c = torch.compile(_critic_input)
 wm_norm_data_c = torch.compile(_wm_norm_data)
@@ -432,6 +466,62 @@ class Graphed:
         return tuple(x.clone() for x in self.out)
 
 
+CAP = args.rollout_cap > 0  # --rollout_cap
+GST_OFF = torch.zeros(len(gradcap.STATS), device=dev)  # the statistics slot of policy_update without --rollout_cap
+if CAP:
+    assert not pipe.stateful, "--rollout_cap: not with stateful sensing"
+    assert args.cap_mode != "switch" or 0 < args.switch_m <= args.pi_batch, "--switch_m: 1 .. --pi_batch"
+
+
+@torch.no_grad()
+def zo_action_grads(top, ctx):
+    """--cap_mode switch: antithetic zeroth-order estimates of the action gradients of the rollouts ``top`` (m,):
+    --switch_n pairs of shifts +-sigma eps (H x A each), imagined from the same starts with the same observation noise as
+    the BPTT rollouts. Returns the estimates (m, H, A) and the per-pair terms (N, m, H, A)."""
+    N, m, sig = args.switch_n, top.shape[0], args.switch_sigma
+    eps = torch.randn(N, m, HZ, J, device=dev)
+    shifts = gradcap.antithetic_shifts(eps, sig)  # (H, 2Nm, A)
+    rep = lambda x: gradcap.replicate(x[top], N)  # noqa: E731  (2Nm, ...) in the same batch order
+    S = tuple(rep(x) for x in ctx["S0"])
+    o_hist, a_prev, f, xi, xi_n, g = (rep(ctx[k]) for k in ("o0", "a_prev0", "f0", "xi", "xi_n", "g0"))
+    U = gradcap.replicate(ctx["U"][:, top].transpose(0, 1), N).transpose(0, 1)  # (H, 2Nm, obs)
+    rs, ds = [], []
+    for t in range(HZ):
+        a_before = a_prev
+        S, a_prev, o_hist, f, g = imag_step_shift(S, o_hist, a_prev, f, xi, xi_n, g, shifts[t], U[t])
+        r_t, d_t = reward_term(S, f, a_prev, a_before)
+        rs.append(r_t), ds.append(d_t)
+    v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g))
+    Jp, _, _ = actor_objective(torch.stack(rs), torch.stack(ds), v_boot, args.gamma, loop_cumprod=GRAPH)
+    return gradcap.zo_estimate(Jp.view(2, N, m), eps, sig)
+
+
+def capped_backward(J_b, das, ctx, Ois, Gis):
+    """--rollout_cap: backward pass of the policy objective in which every rollout whose action gradient exceeds
+    k x the batch median is scaled to the cap, dropped or switched (blinkmimic/gradcap.py). Returns the gradcap.STATS
+    vector of this update. Rollouts are independent, so the gradient of sum_b J_b with respect to the shifts is per rollout."""
+    B = J_b.shape[0]
+    (g_fo,) = torch.autograd.grad(J_b.sum(), das, retain_graph=True)  # (H, B, A)
+    G = gradcap.action_grad_norms(g_fo)
+    w, cap, over = gradcap.rollout_weights(G, args.rollout_cap, args.cap_mode)
+    extra = 0.0
+    if args.cap_mode == "switch":
+        top = torch.topk(G, args.switch_m).indices  # fixed size: the largest action gradients
+        sw = over[top]
+        g_zo = gradcap.cap_norm(zo_action_grads(top, ctx)[0], cap)  # (m, H, A), bounded like the cap
+        w = w.scatter(0, top, torch.where(sw, torch.zeros_like(w[top]), w[top]))
+        # a switched rollout contributes sum_t (d pi_theta(o_t) / d theta)^T g_zo_t at its imagined inputs (held fixed)
+        O = torch.stack([o[top] for o in Ois]).detach().flatten(0, 1)
+        Gl = torch.stack([x[top] for x in Gis]).detach().flatten(0, 1)
+        a_sur = pi(O, Gl).view(HZ, -1, J)
+        extra = (sw.to(a_sur.dtype)[None, :, None] * g_zo.transpose(0, 1) * a_sur).sum()
+        stats = gradcap.tail_stats(G, w, cap, over, sw, g_fo[:, top].transpose(0, 1), g_zo)
+    else:
+        stats = gradcap.tail_stats(G, w, cap, over)
+    (-((w.detach() * J_b).sum() + extra) / B).backward()
+    return stats.detach()
+
+
 def policy_update():
     s, h = sample_valid_starts(args.pi_batch)
     S = unflatten_state(s["s"])
@@ -450,10 +540,18 @@ def policy_update():
     g = g0
     S0 = S
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
+    if CAP:  # zero action shifts (their gradient is the action gradient), replayable noise, the policy's inputs per step
+        das = torch.zeros(HZ, B, J, device=dev, requires_grad=True)
+        U = 2 * torch.rand(HZ, B, mdp.obs_dim, device=dev) - 1
+        ctx = {"S0": S0, "o0": o_hist, "a_prev0": a_prev, "f0": f, "xi": xi, "xi_n": xi_n, "g0": g0, "U": U}
+        Ois, Gis = [], []
     for t in range(HZ):
         Aps.append(a_prev)
         if pipe.stateful:
             S, a_prev, o_hist, f, g, st = imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st)
+        elif CAP:
+            Ois.append(o_hist), Gis.append(g)
+            S, a_prev, o_hist, f, g = imag_step_shift(S, o_hist, a_prev, f, xi, xi_n, g, das[t], U[t])
         else:
             S, a_prev, o_hist, f, g = imag_step(S, o_hist, a_prev, f, xi, xi_n, g)
         Ss.append(S), As.append(a_prev), Fs.append(f), Gs.append(g)
@@ -469,7 +567,11 @@ def policy_update():
     rews, dones = r.detach(), d.detach()
     loss = -J.mean()
     opt_pi.zero_grad(set_to_none=True)
-    loss.backward()
+    if CAP:
+        gst = capped_backward(J, das, ctx, Ois, Gis)
+    else:
+        loss.backward()
+        gst = GST_OFF
     gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
     if args.pi_clip_value > 0:
         nn.utils.clip_grad_value_(pi.parameters(), args.pi_clip_value)
@@ -524,7 +626,7 @@ def policy_update():
             v_loss.backward()
             nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
             opt_v.step()
-    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
+    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach(), gst
 
 
 # ------------------------------------------------------------------------------------------------
@@ -888,7 +990,15 @@ t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
 t_log = time.time()
 step_acc = 0.0
-agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
+agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "gst": []}
+grad_log_f = None
+if CAP:  # --rollout_cap: means of the per-update tail statistics (gradcap.STATS) per log interval
+    grad_log_path = os.path.join(args.log_dir, "grad_log.csv")
+    new_grad_log = not os.path.exists(grad_log_path)
+    grad_log_f = open(grad_log_path, "a")
+    if new_grad_log:
+        grad_log_f.write("iteration," + ",".join(gradcap.STATS) + "\n")
+FULL_AT = {int(x) for x in args.ckpt_full_at.split(",") if x.strip()}  # --ckpt_full_at
 # first iteration with a policy update (after --wm_only_iters); a resumed run is past it
 POLICY_START = args.wm_only_iters if (start_it > 0 or args.wm_only_iters == 0) else None
 DECAY_AT = [None]  # --lr_decay_ret: iteration of the trigger
@@ -933,10 +1043,12 @@ for it in range(start_it, args.iterations):
         open(os.path.join(args.log_dir, "policy_start.txt"), "w").write(f"{POLICY_START}\n")
     if POLICY_START is not None and it >= POLICY_START:
         n_avg0 = int(pi_avg.n_averaged) if pi_avg is not None else 0
-        pl, vl, ir, gn, surv = policy_update_g()
+        pl, vl, ir, gn, surv, gst = policy_update_g()
         if GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
         agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
+        if CAP:
+            agg["gst"].append(gst)
     if (it + 1) % args.log_every == 0:
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         mean_nn = lambda x: mean([v for v in (float(v) for v in x) if v == v])  # noqa: E731  (--reset_masked: NaN = no end)
@@ -954,6 +1066,10 @@ for it in range(start_it, args.iterations):
             why = f"training return {row[12]:.3f} >= {args.lr_decay_ret}" if row[12] >= args.lr_decay_ret else f"deadline --lr_decay_by {args.lr_decay_by}"
             print(f"--lr_decay_ret: {why} at it {it + 1}: policy LR x{args.pi_lr_mult} -> x1 over {args.lr_decay_len} its", flush=True)
         log_f.flush()
+        if grad_log_f is not None and agg["gst"]:
+            gm = torch.stack(agg["gst"]).mean(0).tolist()
+            grad_log_f.write(f"{it + 1}," + ",".join(f"{x:.6g}" for x in gm) + "\n")
+            grad_log_f.flush()
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
@@ -989,6 +1105,11 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         torch.save(small, path + ".tmp")
         os.replace(path + ".tmp", path)
+    if it + 1 in FULL_AT:  # --ckpt_full_at: everything tools/grad_probe.py needs
+        probe = {"pi": (pi_avg.module if pi_avg is not None else pi).state_dict(), "pi_live": pi.state_dict(),
+                 "wm": wm.state_dict(), "critic": critic.state_dict(), "iteration": it + 1, "args": vars(args),
+                 "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
+        _save_atomic(probe, os.path.join(args.log_dir, f"probe_{it + 1:06d}.pt"))
     if out_of_time:
         print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
         break
