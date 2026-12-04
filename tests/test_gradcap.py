@@ -99,6 +99,10 @@ def test_switch_with_the_first_order_estimate_is_bptt():
     g_sw = g_fo[:, top].transpose(0, 1).detach()
     extra = (sw.double()[None, :, None] * g_sw.transpose(0, 1) * _policy_rows(toy, Ois, Gis, top)).sum()
     assert torch.allclose(_grads((w * J).sum() + extra, params), bptt, rtol=1e-9, atol=1e-12)
+    _, cap, over = gradcap.rollout_weights(G, 1.2, "switch")  # the statistics of the switch branch: shapes and values
+    st = gradcap.tail_stats(G, w, cap, over, sw, g_fo[:, top].transpose(0, 1), g_sw)
+    assert st.shape == (len(gradcap.STATS),) and bool(torch.isfinite(st).all())
+    assert abs(float(st[4]) - 3 / B) < 1e-12 and abs(float(st[5]) - 1) < 1e-9  # switched share; cosine of equal estimates
 
 
 def _policy_rows(toy, Ois, Gis, rows):

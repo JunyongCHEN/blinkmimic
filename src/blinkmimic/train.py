@@ -541,7 +541,7 @@ def policy_update():
     S0 = S
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
     if CAP:  # zero action shifts (their gradient is the action gradient), replayable noise, the policy's inputs per step
-        das = torch.zeros(HZ, B, J, device=dev, requires_grad=True)
+        das = torch.zeros(HZ, B, a_prev.shape[-1], device=dev, requires_grad=True)  # not J: J is this function's objective
         U = 2 * torch.rand(HZ, B, mdp.obs_dim, device=dev) - 1
         ctx = {"S0": S0, "o0": o_hist, "a_prev0": a_prev, "f0": f, "xi": xi, "xi_n": xi_n, "g0": g0, "U": U}
         Ois, Gis = [], []

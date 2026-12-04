@@ -34,7 +34,7 @@ needs huggingface.co and fails silently: check the 40 again).
 
 ## Step 1: smoke test (about 15 min)
 ```bash
-mkdir -p logs/smoke results/smoke
+rm -rf logs/smoke results/smoke; mkdir -p logs/smoke results/smoke   # a re-run starts clean
 for m in scale drop switch; do
   bash scripts/train.sh logs/smoke/$m --seed 0 --rollout_cap 10 --cap_mode $m --iterations 200 --ckpt_full_at 200 > /dev/null 2>&1
 done
@@ -78,13 +78,19 @@ Out of memory: add `--envs 2048 --zo_chunk 16384 --fo_chunk 256` to the command.
 ## Step 4: SuperMimic configuration, E2 (about 1.5-2 h)
 ```bash
 nohup bash -c 'for s in 0; do
-  PRESET_NAME=supermimic bash scripts/train.sh logs/e2/sm_s$s --seed $s --wm_only_iters 0 --noise_ref_ori 0 \
-    --iterations 18000 --ckpt_every 500 --ckpt_minutes 0 --ckpt_full_at 2000,6000,12000,18000 > /dev/null 2>&1
-  bash scripts/eval_run.sh logs/e2/sm_s$s flat > logs/e2/sm_s$s.eval.log 2>&1
+  d=logs/e2/sm_s$s
+  [ -f $d/time_to_target.txt ] && continue                   # done
+  if [ ! -f $d/ckpt_018000.pt ]; then                         # not trained to the end: start over, old folder kept aside
+    [ -e $d ] && mv $d $d.failed.$(date +%s)
+    PRESET_NAME=supermimic bash scripts/train.sh $d --seed $s --wm_only_iters 0 --noise_ref_ori 0 \
+      --iterations 18000 --ckpt_every 500 --ckpt_minutes 0 --ckpt_full_at 2000,6000,12000,18000 > /dev/null 2>&1
+  fi
+  bash scripts/eval_run.sh $d flat > $d.eval.log 2>&1
 done' > /dev/null 2>&1 &
 ```
 Progress: `tail -n 2 logs/e2/sm_s*/stdout.log` (a line every 50 iterations). Push every hour or so (step R).
-**Done when** each `logs/e2/sm_s<seed>/` has `last.pt` and `time_to_target.txt`. Push (step R).
+**Done when** each `logs/e2/sm_s<seed>/` has `ckpt_018000.pt` and `time_to_target.txt` (`last.pt` alone is not enough:
+without `--ckpt_light` it is rewritten at every checkpoint). An interrupted step: run the same block again. Push (step R).
 
 ## Step R: push results (any time, safe while jobs run)
 ```bash
