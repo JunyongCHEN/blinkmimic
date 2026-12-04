@@ -23,10 +23,10 @@ experiments from its own copy of these instructions. Background: `EXPERIMENTS.md
 ```bash
 git remote -v | grep mine                                   # the human's repository
 git branch --show-current                                   # cap-switch
-git log -1 --format=%s                                      # the experiments commit (title starts "Cap, drop, switch")
+git merge-base --is-ancestor 052921c HEAD && echo "code ok" # must print "code ok" (the fixed code, 052921c, or newer)
 nvidia-smi                                                  # an RTX 5090, driver >= 570, no other jobs
 ls data/lafan1_g1 | wc -l                                   # 40
-uv run python tools/test_env.py                             # round-trip errors ~1e-6, rewards printed, no Traceback
+uv run python tools/test_env.py                             # "roundtrip" errors far below 1e-3, rewards printed, no Traceback
 PYTHONPATH=src uv run python tests/test_gradcap.py          # 6 lines starting "ok"
 ```
 **Done when** every line gives the expected output. `data/` missing: ask the human (or `tools/download_data.sh`, which

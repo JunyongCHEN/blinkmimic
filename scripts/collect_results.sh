@@ -4,6 +4,7 @@
 # (../blinkmimic-results-<TAG>) on an orphan branch that holds nothing but collected/<TAG>/. Run it as often as you like.
 # Usage: bash scripts/collect_results.sh <TAG> [remote]        e.g. bash scripts/collect_results.sh A mine
 set -eu -o pipefail
+export GIT_TERMINAL_PROMPT=0 # no credentials: fail with an error instead of waiting at a hidden prompt
 cd "$(dirname "$0")/.."
 TAG=${1:?usage: bash scripts/collect_results.sh <TAG> [remote]}
 REMOTE=${2:-mine}
