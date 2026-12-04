@@ -24,6 +24,27 @@ import torch
 MODES = ("scale", "drop", "switch")
 # columns of the per-update statistics vector (train.py writes their means to grad_log.csv)
 STATS = ("G_med", "frac_over", "share_over", "kept_share", "frac_switched", "zo_cos", "zo_norm_rel")
+CACHE_TAG = "two-pass-backward"  # torch.compile cache entries of --rollout_cap runs: see two_pass_backward_compile
+
+
+def two_pass_backward_compile():
+    """Make torch.compile safe for the two backward passes of train.py --rollout_cap through one graph
+    (torch.autograd.grad with retain_graph=True for the action gradients, then .backward()). Call it before anything
+    is compiled.
+
+    By default (torch 2.9) a compiled backward may reuse the memory of its saved tensors ("donated buffers"), which is
+    valid for one backward pass only. PyTorch decides this at a graph's first backward and keeps the compiled code in
+    its on-disk cache (TORCHINDUCTOR_CACHE_DIR, default /tmp/torchinductor_<user>) for every later run on the machine.
+    A main-arm run (one backward pass) thus leaves code that a later capped run of the same function loads: PyTorch
+    refuses its retain_graph pass ("compiled with non-empty donated buffers"). With donation disabled alone, the
+    kernel cache, whose key ignores donation, still hands over that code, which overwrites the saved tensors in the
+    first pass, and the second pass computes a wrong gradient without an error. Hence no donated buffers, and cache
+    entries of their own (tests/test_compile_cache.py). Same arithmetic; only memory reuse differs."""
+    import torch._functorch.config
+    import torch.compiler.config
+
+    torch._functorch.config.donated_buffer = False
+    torch.compiler.config.cache_key_tag = CACHE_TAG
 
 
 def action_grad_norms(g: torch.Tensor) -> torch.Tensor:

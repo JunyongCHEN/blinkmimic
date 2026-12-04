@@ -171,6 +171,8 @@ from blinkmimic.sensing import ObsPipeline
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
+if args.rollout_cap > 0:  # capped_backward runs two backward passes through one compiled graph; before any compile
+    gradcap.two_pass_backward_compile()
 torch.manual_seed(args.seed)
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 dev = "cuda:0"

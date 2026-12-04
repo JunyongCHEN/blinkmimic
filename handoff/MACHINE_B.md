@@ -1,4 +1,4 @@
-# Handoff for the Cursor agent on machine B (round 2)
+# Handoff for the Cursor agent on machine B (round 2b)
 
 You run experiments for a course project (IOTA5201, HKUST-GZ: "Cap or switch? First- vs zeroth-order world-model
 policy gradients", built on BlinkMimic). Your job: update the code, run the steps below on this machine's GPU, check
@@ -7,14 +7,22 @@ Background: `EXPERIMENTS.md` (read it once); do not change the plan.
 
 Round 1 on this machine finished E4 seeds 1 and 3, the probe of main_s1 and E2 seeds 1 and 2; keep all of
 `logs/` and `results/`. In round 1 the code was changed here (`J` -> `J_b` in `policy_update`); the shared code now
-contains an equivalent fix, so step 0 records the local change and then switches to the shared code.
+contains an equivalent fix, which step 0 of round 2 switched to (that local change is kept in the stash).
+
+Round 2 stopped in step 1: `main_s4` finished, but `cap_s4`, `drop_s4` and `switch_s4` failed in their first policy
+update with `RuntimeError: This backward function was compiled with non-empty donated buffers ...`. The cause was not
+the code you ran but PyTorch's on-disk compile cache (`/tmp/torchinductor_<user>`, which git does not touch): it held
+code that `main_s4` had compiled for one backward pass, and the capped runs, which need two passes through the same
+compiled functions, loaded it (in round 1 the capped smoke test compiled first, so this did not happen). The code you
+get in step 0 below gives the capped runs compile-cache entries of their own, and a new test checks exactly this case.
+`main_s4` is valid and is kept: do not delete any run folder, and do not delete the compile cache.
 
 ## Rules (read first)
 1. **Do not edit** anything under `src/`, `tools/`, `scripts/`, `tests/`, and do not change any flag, seed, iteration
    count or setting below. If something fails: stop, write the exact error into `STATUS_B.md`, package (step P), and
    ask the human. Do not fix the research code yourself.
 2. **No pushes.** This machine cannot write to GitHub: never `git push` or `git commit`. The only git commands you run
-   are those of step 0. Results go back as a zip (step P), which the human copies.
+   are those of step 0 below. Results go back as a zip (step P), which the human copies.
 3. **One GPU job at a time, and nothing else on the GPU.** Before each step, `nvidia-smi` must work and list no other
    process. If another process uses the GPU (round 1: an ollama server caused out-of-memory), ask the human; do not
    stop other processes yourself.
@@ -23,29 +31,39 @@ contains an equivalent fix, so step 0 records the local change and then switches
    numbers).
 6. If a session ends early, continue from the first step whose "Done when" is not yet true.
 
-## Step 0: update the code and check (10 min)
+## Step 0: update the code, check, and compile the capped arms (about 25 min)
+Step 0 of round 2 (the record of the round-1 change and the stash) is done; do not repeat its `git diff` or `git stash`.
 ```bash
-mkdir -p results
-git diff 2d4142d > results/round1_code_vs_2d4142d_B.diff  # records the round-1 code change (expected: the J -> J_b rename)
-git stash                                                 # sets the local change aside (kept in the stash)
 git fetch mine                                            # read-only
-git checkout -B cap-switch mine/cap-switch                # the current code
-git merge-base --is-ancestor 052921c HEAD && echo "code ok"   # must print "code ok"
+git checkout -B cap-switch mine/cap-switch                # the fixed code
+grep -q two_pass_backward_compile src/blinkmimic/train.py && echo "code ok"   # must print "code ok"
 git status --porcelain --untracked-files=no               # must print nothing
 nvidia-smi                                                # an RTX 5090, no other process; not "Driver/library version mismatch"
 uv run python tools/test_env.py                           # "roundtrip" errors far below 1e-3, rewards printed, no Traceback
 PYTHONPATH=src uv run python tests/test_gradcap.py        # 6 lines starting "ok"
+PYTHONPATH=src uv run python tests/test_compile_cache.py  # 3 lines starting "ok", then one line starting "info"
+rm -rf logs/warmup_r2b; mkdir -p logs/warmup_r2b          # three short capped runs: compile the capped arms first, as in round 1
+for m in scale drop switch; do
+  bash scripts/train.sh logs/warmup_r2b/$m --seed 0 --rollout_cap 10 --cap_mode $m --iterations 200 > /dev/null 2>&1
+done
+grep -h "cuda_graph: captured policy_update\|Traceback\|Error" logs/warmup_r2b/*/stdout.log
 ```
-**Done when** every line gives the expected output. At the end of round 1, `nvidia-smi` reported "Driver/library
-version mismatch" (a driver update was installed while the machine was running): if it still does, the machine needs a
-reboot; stop and ask the human.
+**Done when** every line gives the expected output, and the last command prints three lines
+`cuda_graph: captured policy_update ...` and nothing else. `test_compile_cache.py` takes a few minutes and uses its
+own temporary cache, not the machine's; its `info` line is expected to name the round-2 error (`RuntimeError: This
+backward function was compiled with non-empty donated buffers ...`): write that line into the status. The three short
+runs compile the capped arms into their own cache entries, so that the capped runs of step 1 start with compiled code,
+as in round 1. If `nvidia-smi` reports "Driver/library version mismatch", the machine needs a reboot: stop and ask
+the human.
 
-## Step 1: training arms, seed 4 (about 1.5 h)
+## Step 1: training arms, seed 4 (about 1.2 h)
 ```bash
-nohup env GPUS=0 SEEDS="4" EXTRA="--ckpt_full_at 500,1000,2000,3500" bash scripts/run_arms.sh logs/e4 > logs/e4_runner_B_round2.log 2>&1 &
+nohup env GPUS=0 SEEDS="4" EXTRA="--ckpt_full_at 500,1000,2000,3500" bash scripts/run_arms.sh logs/e4 > logs/e4_runner_B_round2b.log 2>&1 &
 ```
-4 runs: arms main, cap, drop, switch for seed 4 (the round-1 runs of seeds 1 and 3 are left as they are). Each
-trains about 8 min (switch about 15 min) and is then evaluated (about 14 min). Progress: `cat logs/e4_runner_B_round2.log`.
+4 runs: arms main, cap, drop, switch for seed 4 (the round-1 runs of seeds 1 and 3 are left as they are). `main_s4`
+finished in round 2 and is skipped; the capped runs start over (the runner keeps each failed folder aside as
+`<folder>.failed.<time>`). Each trains about 8 min (switch about 15 min) and is then evaluated (about 14 min).
+Progress: `cat logs/e4_runner_B_round2b.log`.
 **Done when** the runner log ends with `all runs finished` and all 4 folders `logs/e4/{main,cap,drop,switch}_s4/` have
 `time_to_target.txt`. A `FAILED` or `EVAL FAILED` line: run the same command once more (it redoes only what is
 missing); if it fails again, stop and ask.

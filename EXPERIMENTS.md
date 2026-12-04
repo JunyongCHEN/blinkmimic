@@ -15,6 +15,7 @@ This branch adds, on top of BlinkMimic commit `d264658`:
 | Step-by-step instructions for the two GPU machines (for a coding agent or a person) | `handoff/MACHINE_A.md`, `handoff/MACHINE_B.md` |
 | Fallback preset without the update CUDA graphs: `PRESET_NAME=main_nograph` | `scripts/presets.sh`, `scripts/train.sh` |
 | CPU tests of the gradient maths | `tests/test_gradcap.py` |
+| `--rollout_cap` runs: no donated buffers and compile-cache entries of their own, so that their two backward passes are safe whatever ran before on the machine; tested with fresh processes on a shared cache | `gradcap.two_pass_backward_compile`, `tests/test_compile_cache.py` |
 
 ## 0. Setup check (once)
 
@@ -24,6 +25,7 @@ git apply --check cap_switch.patch && git apply cap_switch.patch
 uv sync && tools/download_data.sh && ls data/lafan1_g1 | wc -l   # 40
 uv run python tools/test_env.py
 PYTHONPATH=src uv run python tests/test_gradcap.py              # 6 x ok
+PYTHONPATH=src uv run python tests/test_compile_cache.py        # 3 x ok, 1 x info (the error it prevents)
 ```
 
 ## 1. Smoke test (~10 min, one GPU)
