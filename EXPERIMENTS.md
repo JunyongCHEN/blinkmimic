@@ -11,7 +11,7 @@ This branch adds, on top of BlinkMimic commit `d264658`:
 | `grad_log.csv` (with `--rollout_cap`): per log interval the median gradient norm, share of rollouts over the cap, their share of the summed norm, kept share, switched share, and cosine / norm of the zeroth-order estimates vs. first order | run directory |
 | Gradient probe (E3): first- vs zeroth-order action gradients per start state, redraw test, simulator check | `tools/grad_probe.py` |
 | Arms × seeds on several GPUs, each run evaluated right after training | `scripts/run_arms.sh`, `scripts/eval_run.sh` |
-| Small result files (no checkpoints) pushed to branch `results-<TAG>` | `scripts/collect_results.sh` |
+| One zip per machine with the small result files (no checkpoints or data) and the code state that produced them | `tools/package_results.py` |
 | Step-by-step instructions for the two GPU machines (for a coding agent or a person) | `handoff/MACHINE_A.md`, `handoff/MACHINE_B.md` |
 | Fallback preset without the update CUDA graphs: `PRESET_NAME=main_nograph` | `scripts/presets.sh`, `scripts/train.sh` |
 | CPU tests of the gradient maths | `tests/test_gradcap.py` |
@@ -62,5 +62,7 @@ exploration noise); E3 reports σ = 0.1 and N = 64 / 1024 as sensitivity checks 
 
 ## Two machines
 
-Machine A runs seeds 0, 2, 4 of E4, the probe of `main_s0` and E2 seed 0; machine B seeds 1, 3, the probe of `main_s1`
-and E2 seeds 1, 2. Each follows its `handoff/MACHINE_<TAG>.md` and pushes results with `scripts/collect_results.sh <TAG> mine`.
+The GPU machines pull this branch read-only and return results as a zip (`tools/package_results.py <TAG>`), never by
+pushing. Round 1: machine B ran E4 seeds 1 and 3, the probe of `main_s1` and E2 seeds 1 and 2. Round 2
+(`handoff/MACHINE_A.md`, `handoff/MACHINE_B.md`): machine A runs E4 seeds 0 and 2 and the probe of `main_s0`; machine B
+runs E4 seed 4 and E2 seed 0.

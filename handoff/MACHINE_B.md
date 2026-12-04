@@ -1,83 +1,58 @@
-# Handoff for the Cursor agent on machine B
+# Handoff for the Cursor agent on machine B (round 2)
 
 You run experiments for a course project (IOTA5201, HKUST-GZ: "Cap or switch? First- vs zeroth-order world-model
-policy gradients", built on BlinkMimic). The code is finished and tested on CPU; your job is to run it on this
-machine's GPU, check each step, and send the results back. Machine A runs a different share of the same
-experiments from its own copy of these instructions. Background: `EXPERIMENTS.md` (read it once); do not change the plan.
+policy gradients", built on BlinkMimic). Your job: update the code, run the steps below on this machine's GPU, check
+each step, and package the results as a zip for the human. Machine A runs a different share at the same time.
+Background: `EXPERIMENTS.md` (read it once); do not change the plan.
+
+Round 1 on this machine finished E4 seeds 1 and 3, the probe of main_s1 and E2 seeds 1 and 2; keep all of
+`logs/` and `results/`. In round 1 the code was changed here (`J` -> `J_b` in `policy_update`); the shared code now
+contains an equivalent fix, so step 0 records the local change and then switches to the shared code.
 
 ## Rules (read first)
 1. **Do not edit** anything under `src/`, `tools/`, `scripts/`, `tests/`, and do not change any flag, seed, iteration
-   count or setting below. If something fails: stop, write the exact error into `STATUS_B.md`, push (step R), and
-   ask the human. Do not try to fix the research code yourself.
-2. **One GPU job at a time** (training, evaluation and the probe all use the GPU). Before starting a job,
-   `nvidia-smi` must show no other python process. Running two jobs on one GPU can crash training.
-3. **Long jobs run in the background** with `nohup ... &` and a log file. Never block your terminal for more than a few
-   minutes; check progress with `tail` / `cat` on the log.
-4. **Push only with** `bash scripts/collect_results.sh B mine`. Never push to `cap-switch` or `main`, never
-   `git add` anything yourself, never commit `data/`, `*.pt` or `.venv/`.
-5. Keep `STATUS_B.md` in the repository root: append one line per action (time, step, command, outcome, key
-   numbers). It is pushed with the results, so the human can follow from elsewhere.
-6. If a session ends early, the next one continues from the first step whose "Done when" is not yet true.
+   count or setting below. If something fails: stop, write the exact error into `STATUS_B.md`, package (step P), and
+   ask the human. Do not fix the research code yourself.
+2. **No pushes.** This machine cannot write to GitHub: never `git push` or `git commit`. The only git commands you run
+   are those of step 0. Results go back as a zip (step P), which the human copies.
+3. **One GPU job at a time, and nothing else on the GPU.** Before each step, `nvidia-smi` must work and list no other
+   process. If another process uses the GPU (round 1: an ollama server caused out-of-memory), ask the human; do not
+   stop other processes yourself.
+4. **Long jobs run in the background** with `nohup ... &`; check progress with `cat` / `tail` on their logs.
+5. Keep appending to `STATUS_B.md` in the repository root: one line per action (time, step, command, outcome, key
+   numbers).
+6. If a session ends early, continue from the first step whose "Done when" is not yet true.
 
-## Step 0: environment (5 min)
+## Step 0: update the code and check (10 min)
 ```bash
-git remote -v | grep mine                                   # the human's repository
-git branch --show-current                                   # cap-switch
-git merge-base --is-ancestor 052921c HEAD && echo "code ok" # must print "code ok" (the fixed code, 052921c, or newer)
-nvidia-smi                                                  # an RTX 5090, driver >= 570, no other jobs
-ls data/lafan1_g1 | wc -l                                   # 40
-uv run python tools/test_env.py                             # "roundtrip" errors far below 1e-3, rewards printed, no Traceback
-PYTHONPATH=src uv run python tests/test_gradcap.py          # 6 lines starting "ok"
+mkdir -p results
+git diff 2d4142d > results/round1_code_vs_2d4142d_B.diff  # records the round-1 code change (expected: the J -> J_b rename)
+git stash                                                 # sets the local change aside (kept in the stash)
+git fetch mine                                            # read-only
+git checkout -B cap-switch mine/cap-switch                # the current code
+git merge-base --is-ancestor 052921c HEAD && echo "code ok"   # must print "code ok"
+git status --porcelain --untracked-files=no               # must print nothing
+nvidia-smi                                                # an RTX 5090, no other process; not "Driver/library version mismatch"
+uv run python tools/test_env.py                           # "roundtrip" errors far below 1e-3, rewards printed, no Traceback
+PYTHONPATH=src uv run python tests/test_gradcap.py        # 6 lines starting "ok"
 ```
-**Done when** every line gives the expected output. `data/` missing: ask the human (or `tools/download_data.sh`, which
-needs huggingface.co and fails silently: check the 40 again).
+**Done when** every line gives the expected output. At the end of round 1, `nvidia-smi` reported "Driver/library
+version mismatch" (a driver update was installed while the machine was running): if it still does, the machine needs a
+reboot; stop and ask the human.
 
-## Step 1: smoke test (about 15 min)
+## Step 1: training arms, seed 4 (about 1.5 h)
 ```bash
-rm -rf logs/smoke results/smoke; mkdir -p logs/smoke results/smoke   # a re-run starts clean
-for m in scale drop switch; do
-  bash scripts/train.sh logs/smoke/$m --seed 0 --rollout_cap 10 --cap_mode $m --iterations 200 --ckpt_full_at 200 > /dev/null 2>&1
-done
-grep -h "cuda_graph: captured\|Traceback\|Error" logs/smoke/*/stdout.log
-tail -n 2 logs/smoke/*/grad_log.csv
-PYTHONPATH=src uv run python tools/grad_probe.py --ckpt logs/smoke/switch/probe_000200.pt \
-  --out results/smoke/probe.csv --candidates 2048 --per_band 40 --zo_n 64,256 --lead 20 > results/smoke/probe.log 2>&1
-grep "round-trip\|band sizes\|wrote\|Traceback" results/smoke/probe.log
+nohup env GPUS=0 SEEDS="4" EXTRA="--ckpt_full_at 500,1000,2000,3500" bash scripts/run_arms.sh logs/e4 > logs/e4_runner_B_round2.log 2>&1 &
 ```
-**Done when**
-- each `logs/smoke/*/stdout.log` contains `cuda_graph: captured policy_update` and no Traceback;
-- each `grad_log.csv` has rows whose numbers are finite (no `nan`/`inf`); write the last row of each into the status
-  (an early policy may have few or no rollouts over the cap, so `frac_over` and `frac_switched` may be 0 here);
-- the probe printed a state round-trip with all errors below 1e-3, the band sizes, and `wrote results/smoke/probe.csv`.
-
-Record the grad_log rows and the probe lines in `STATUS_B.md`, then push (step R).
-**If a run fails at a CUDA graph capture** (error mentions graph/capture): STOP and ask the human. The fallback
-(`PRESET_NAME=main_nograph`) must then be used by both machines for every run, so the human decides.
-
-## Step 2: training arms, E1 + E4 (about 2 h)
-```bash
-nohup env GPUS=0 SEEDS="1 3" EXTRA="--ckpt_full_at 500,1000,2000,3500" bash scripts/run_arms.sh logs/e4 > logs/e4_runner_B.log 2>&1 &
-```
-8 runs: arms main, cap, drop, switch for seeds 1 and 3. Each trains about 8 min (switch about 15-20 min) and is then
-evaluated on the same GPU (about 5 min). Progress: `cat logs/e4_runner_B.log`. Push after every few finished runs (step R).
-**Done when** the runner log ends with `all runs finished` and every `logs/e4/<arm>_s<seed>/` of this machine has
+4 runs: arms main, cap, drop, switch for seed 4 (the round-1 runs of seeds 1 and 3 are left as they are). Each
+trains about 8 min (switch about 15 min) and is then evaluated (about 14 min). Progress: `cat logs/e4_runner_B_round2.log`.
+**Done when** the runner log ends with `all runs finished` and all 4 folders `logs/e4/{main,cap,drop,switch}_s4/` have
 `time_to_target.txt`. A `FAILED` or `EVAL FAILED` line: run the same command once more (it redoes only what is
-missing); if it fails again, stop and report.
+missing); if it fails again, stop and ask.
 
-## Step 3: gradient probe, E3 (about 1 h)
+## Step 2: SuperMimic configuration, E2 seed 0 (about 2.5 h)
 ```bash
-mkdir -p results/e3
-nohup bash -c 'for it in 000500 001000 002000 003500; do
-  PYTHONPATH=src uv run python tools/grad_probe.py --ckpt logs/e4/main_s1/probe_$it.pt \
-    --out results/e3/main_s1_$it.csv > results/e3/main_s1_$it.log 2>&1
-done' > /dev/null 2>&1 &
-```
-**Done when** `results/e3/` has 4 `.csv` and 4 `.json` files (each log ends with `wrote ...`). Push (step R).
-Out of memory: add `--envs 2048 --zo_chunk 16384 --fo_chunk 256` to the command.
-
-## Step 4: SuperMimic configuration, E2 (about 3-4 h)
-```bash
-nohup bash -c 'for s in 1 2; do
+nohup bash -c 'for s in 0; do
   d=logs/e2/sm_s$s
   [ -f $d/time_to_target.txt ] && continue                   # done
   if [ ! -f $d/ckpt_018000.pt ]; then                         # not trained to the end: start over, old folder kept aside
@@ -86,20 +61,19 @@ nohup bash -c 'for s in 1 2; do
       --iterations 18000 --ckpt_every 500 --ckpt_minutes 0 --ckpt_full_at 2000,6000,12000,18000 > /dev/null 2>&1
   fi
   bash scripts/eval_run.sh $d flat > $d.eval.log 2>&1
-done' > /dev/null 2>&1 &
+done' > logs/e2_nohup_B_round2.log 2>&1 &
 ```
-Progress: `tail -n 2 logs/e2/sm_s*/stdout.log` (a line every 50 iterations). Push every hour or so (step R).
-**Done when** each `logs/e2/sm_s<seed>/` has `ckpt_018000.pt` and `time_to_target.txt` (`last.pt` alone is not enough:
-without `--ckpt_light` it is rewritten at every checkpoint). An interrupted step: run the same block again. Push (step R).
+Progress: `tail -n 2 logs/e2/sm_s0/stdout.log` (a line every 50 iterations).
+**Done when** `logs/e2/sm_s0/` has `ckpt_018000.pt` and `time_to_target.txt`. An interrupted step: run the same block
+again.
 
-## Step R: push results (any time, safe while jobs run)
+## Step P: package the results (at the end; also whenever the human asks)
 ```bash
-bash scripts/collect_results.sh B mine
+uv run python tools/package_results.py B
 ```
-It pushes only small text files (CSV, JSON, logs) to the branch `results-B`. If the commit fails with
-"Please tell me who you are", ask the human for the name and e-mail to use (their GitHub noreply address) and set
-them for this repository only: `git config user.name "..."; git config user.email "..."`.
+It writes `results/package_B_<date-time>.zip` (small text files only: CSV, JSON, logs, the status, and which code
+ran; no checkpoints or data) and prints its full path.
 
 ## Finish
-Final push (step R), then tell the human: "Machine B finished; results are on branch results-B", with the
-`time_to_target.txt` lines of each run and any problems.
+Package (step P), then tell the human: "Machine B finished", the zip's full path, the `time_to_target.txt` line of
+each new run, and any problems.
